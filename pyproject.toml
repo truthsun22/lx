@@ -4,4 +4,11 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["fastapi", "uvicorn"]
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "asyncpg",
+    "sqlalchemy",
+    "python-multipart",
+    "psycopg2-binary>=2.9.12",
+]
