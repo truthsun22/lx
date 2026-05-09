@@ -5,10 +5,11 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi",
+    "fastapi", 
     "uvicorn",
     "asyncpg",
     "sqlalchemy",
     "python-multipart",
-    "psycopg2-binary>=2.9.12",
+    "requests",
+    "psycopg2-binary"
 ]
