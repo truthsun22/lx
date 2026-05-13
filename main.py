@@ -1,7 +1,7 @@
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from sqlalchemy import create_engine, text, MetaData, Table, Column, Integer, String, DateTime, Index
+from sqlalchemy import create_engine, text, MetaData, Table, Column, Integer, String, DateTime, Index, false
 from sqlalchemy.pool import QueuePool
 import os
 import datetime
@@ -12,6 +12,9 @@ import glob
 import requests
 import zipfile
 import traceback
+import urllib.parse
+
+from starlette.staticfiles import StaticFiles
 
 app = FastAPI()
 
@@ -19,11 +22,38 @@ API_KEY = os.getenv("API_KEY", "deepNature#123456")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["*"],  # 显式加上 "null"
+    # allow_origins=["http://localhost:8071", "http://127.0.0.1:8071", "http://192.168.1.184:8071"],
+    allow_credentials=False,  # 注意：如果是 null 源，通常建议设为 False
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition", "Content-Type", "Cache-Control"]
 )
+
+# 挂载静态文件目录
+static_dir = os.path.join(os.path.dirname(__file__), "static")
+if os.path.exists(static_dir):
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+@app.middleware("http")
+async def api_key_middleware(request, call_next):
+    # 允许 OPTIONS 请求通过（CORS 预检请求）
+    if request.method == "OPTIONS":
+        response = await call_next(request)
+        return response
+
+    api_key = request.headers.get("authorization")
+
+    # 排除静态文件和测试页面
+    path = request.url.path
+    if path.startswith("/static/") or path == "/favicon.ico" or path.startswith("/preview_file"):
+        response = await call_next(request)
+        return response
+
+    if api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Unauthorized: Invalid API Key")
+    response = await call_next(request)
+    return response
 
 RAG_URL = os.getenv("RAG_URL", "http://192.168.1.184:8070/")
 # RAG_URL = os.getenv("RAG_URL", "http://127.0.0.1:8070/")
@@ -154,13 +184,7 @@ def init_database():
         raise  # 重新抛出异常,因为数据库初始化失败应该阻止应用启动
 
 
-@app.middleware("http")
-async def api_key_middleware(request, call_next):
-    api_key = request.headers.get("api_key")
-    if api_key != API_KEY:
-        raise HTTPException(status_code=401, detail="Unauthorized: Invalid API Key")
-    response = await call_next(request)
-    return response
+
 
 @app.post("/save_analysis")
 def save_analysis(ai_analysis: str, app_name: str, business_name: str, chat_id: str = Query(...), file_array: str = Query(None)):
@@ -388,10 +412,16 @@ def download_analysis(business_id: str = Query(...)):
 
         logger.info(f"开始下载zip文件: {zip_file_path}")
 
+        # 处理中文文件名编码问题
+        encoded_filename = urllib.parse.quote(f"{folder_name}.zip")
+
         return FileResponse(
             path=zip_file_path,
             filename=f"{folder_name}.zip",
-            media_type='application/zip'
+            media_type='application/zip',
+            headers={
+                'Content-Disposition': f'attachment; filename*=UTF-8\'\'{encoded_filename}'
+            }
         )
 
     except Exception as e:
@@ -402,10 +432,11 @@ def download_analysis(business_id: str = Query(...)):
 def query_analysis(
     business_id: str = Query(None),
     business_type: str = Query(None),
-    start_time: datetime.datetime = Query(None),
-    end_time: datetime.datetime = Query(None),
+    start_time: str = Query(None),
+    end_time: str = Query(None),
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1)
+    page_size: int = Query(20, ge=1),
+    order_by: str = Query("desc", regex="^(asc|desc)$")
 ):
     try:
         offset = (page - 1) * page_size
@@ -426,15 +457,25 @@ def query_analysis(
             query = text(str(query) + " AND business_type = :business_type")
             params["business_type"] = business_type
 
-        if start_time:
-            query = text(str(query) + " AND create_time >= :start_time")
-            params["start_time"] = start_time
+        # 解析并验证日期参数
+        if start_time and start_time.strip():
+            try:
+                parsed_start_time = datetime.datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+                query = text(str(query) + " AND create_time >= :start_time")
+                params["start_time"] = parsed_start_time
+            except ValueError:
+                return {"code": 400, "message": f"Invalid start_time format: {start_time}"}
 
-        if end_time:
-            query = text(str(query) + " AND create_time <= :end_time")
-            params["end_time"] = end_time
+        if end_time and end_time.strip():
+            try:
+                parsed_end_time = datetime.datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+                query = text(str(query) + " AND create_time <= :end_time")
+                params["end_time"] = parsed_end_time
+            except ValueError:
+                return {"code": 400, "message": f"Invalid end_time format: {end_time}"}
 
-        query = text(str(query) + " ORDER BY create_time DESC LIMIT :limit OFFSET :offset")
+        sort_order = "DESC" if order_by == "desc" else "ASC"
+        query = text(str(query) + f" ORDER BY create_time {sort_order} LIMIT :limit OFFSET :offset")
         params["limit"] = page_size
         params["offset"] = offset
 
@@ -452,13 +493,22 @@ def query_analysis(
             count_query = text(str(count_query) + " AND business_type = :business_type")
             count_params["business_type"] = business_type
 
-        if start_time:
-            count_query = text(str(count_query) + " AND create_time >= :start_time")
-            count_params["start_time"] = start_time
+        # 解析并验证日期参数用于计数查询
+        if start_time and start_time.strip():
+            try:
+                parsed_start_time = datetime.datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+                count_query = text(str(count_query) + " AND create_time >= :start_time")
+                count_params["start_time"] = parsed_start_time
+            except ValueError:
+                pass  # 如果解析失败，忽略该条件
 
-        if end_time:
-            count_query = text(str(count_query) + " AND create_time <= :end_time")
-            count_params["end_time"] = end_time
+        if end_time and end_time.strip():
+            try:
+                parsed_end_time = datetime.datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+                count_query = text(str(count_query) + " AND create_time <= :end_time")
+                count_params["end_time"] = parsed_end_time
+            except ValueError:
+                pass  # 如果解析失败，忽略该条件
 
         with engine.connect() as conn:
             count_result = conn.execute(count_query, count_params)
@@ -525,21 +575,136 @@ def get_analysis_content(business_id: str = Query(...)):
         logger.error(f"查询分析内容时发生错误: {str(e)}", exc_info=True)
         return {"code": 500, "message": str(e)}
 
-
-@app.post("/update_analysis_content")
-def update_analysis_content(business_id: str = Query(...), new_content: str = Query(...)):
+# 获取分析详情
+@app.get("/get_analysis_detail")
+def get_analysis_detail(business_id: str = Query(...)):
     try:
         if not business_id or not business_id.strip():
             return {"code": 400, "message": "business_id 参数不能为空"}
 
-        if not new_content or not new_content.strip():
-            return {"code": 400, "message": "new_content 参数不能为空"}
+        logger.info(f"开始查询分析详情 - business_id: {business_id}")
+
+        with engine.connect() as conn:
+            query = text("""
+                SELECT id, business_id, business_type, save_path, chat_id, content, upload_file, create_time, update_time 
+                FROM lx_analysis 
+                WHERE business_id = :business_id AND is_deleted = 0
+            """)
+            result = conn.execute(query, {"business_id": business_id})
+            row = result.fetchone()
+
+            if not row:
+                logger.warning(f"未找到business_id对应的记录: {business_id}")
+                return {"code": 404, "message": f"未找到business_id为 {business_id} 的记录"}
+
+            record = {
+                "id": row[0],
+                "business_id": row[1],
+                "business_type": row[2],
+                "content": row[5],
+                "create_time": row[7],
+                "update_time": row[8]
+            }
+
+        save_path = row[3]
+        media_files = []
+
+        if save_path and os.path.exists(save_path):
+            image_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.svg'}
+            pdf_extension = '.pdf'
+
+            for root, dirs, files in os.walk(save_path):
+                for file in files:
+                    file_ext = os.path.splitext(file)[1].lower()
+
+                    if file_ext in image_extensions or file_ext == pdf_extension:
+                        full_path = os.path.join(root, file)
+                        file_type = 'image' if file_ext in image_extensions else 'pdf'
+
+                        media_files.append({
+                            'filename': file,
+                            'type': file_type,
+                            'extension': file_ext,
+                            'path': full_path
+                        })
+
+        logger.info(f"找到 {len(media_files)} 个媒体文件 - business_id: {business_id}")
+
+        record["media_files"] = media_files
+        record["total_media"] = len(media_files)
+
+        return {
+            "code": 200,
+            "message": "成功",
+            "data": record
+        }
+
+    except Exception as e:
+        logger.error(f"查询分析详情时发生错误: {str(e)}", exc_info=True)
+        return {"code": 500, "message": str(e)}
+
+# 预览文件
+@app.get("/preview_file")
+def preview_file(file_path: str = Query(...)):
+    try:
+        if not file_path or not file_path.strip():
+            return {"code": 400, "message": "file_path 参数不能为空"}
+
+        logger.info(f"开始预览文件 - file_path: {file_path}")
+
+        if not os.path.exists(file_path):
+            logger.error(f"文件不存在: {file_path}")
+            return {"code": 404, "message": f"文件不存在"}
+
+        filename = os.path.basename(file_path)
+        file_ext = os.path.splitext(filename)[1].lower()
+
+        media_type_map = {
+            '.pdf': 'application/pdf',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.png': 'image/png',
+            '.gif': 'image/gif',
+            '.bmp': 'image/bmp',
+            '.webp': 'image/webp',
+            '.svg': 'image/svg+xml'
+        }
+
+        media_type = media_type_map.get(file_ext, 'application/octet-stream')
+
+        encoded_filename = urllib.parse.quote(filename)
+
+        return FileResponse(
+            path=file_path,
+            media_type=media_type,
+            headers={
+                'Content-Disposition': f'inline; filename*=UTF-8\'\'{encoded_filename}',
+                'Cache-Control': 'public, max-age=3600'
+            }
+        )
+
+    except Exception as e:
+        logger.error(f"预览文件时发生错误: {str(e)}", exc_info=True)
+        return {"code": 500, "message": str(e)}
+
+@app.post("/update_analysis_content")
+async def update_analysis_content(business_id: str = Query(...), request: Request = None):
+    try:
+        if not business_id or not business_id.strip():
+            return {"code": 400, "message": "business_id 参数不能为空"}
 
         logger.info(f"开始更新分析内容 - business_id: {business_id}")
 
+        # 从请求体中直接获取原始JSON数据
+        body_bytes = await request.body()
+        body_text = body_bytes.decode('utf-8')
+
+        if not body_text or not body_text.strip():
+            return {"code": 400, "message": "请求体不能为空"}
+
         # 验证新的content是否为有效的JSON
         try:
-            content_json = json.loads(new_content)
+            content_json = json.loads(body_text)
         except json.JSONDecodeError as e:
             logger.error(f"新的content不是有效的JSON格式: {str(e)}")
             return {"code": 400, "message": f"新的content不是有效的JSON格式: {str(e)}"}
@@ -564,7 +729,7 @@ def update_analysis_content(business_id: str = Query(...), new_content: str = Qu
                 WHERE business_id = :business_id
             """)
             conn.execute(update_stmt, {
-                "new_content": new_content,
+                "new_content": body_text,
                 "update_time": datetime.datetime.now(),
                 "business_id": business_id
             })
@@ -589,7 +754,7 @@ def update_analysis_content(business_id: str = Query(...), new_content: str = Qu
 
             # 重新生成txt文件
             with open(txt_file_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
+                f.write(body_text)
             logger.info(f"新的分析结果已保存到文件: {txt_file_path}")
 
         logger.info(f"分析内容更新完成 - business_id: {business_id}")
